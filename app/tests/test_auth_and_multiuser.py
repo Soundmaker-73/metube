@@ -513,3 +513,35 @@ async def test_clear_completed_keeps_file_when_deletion_disabled(auth_env):
     await dq.clear(["https://example.com/v2"], for_user="alice")
     assert os.path.exists(video_path) is True
     assert not dq.done.exists("https://example.com/v2")
+
+
+
+@pytest.mark.asyncio
+async def test_concurrent_setup_creates_only_one_admin(auth_env, monkeypatch):
+    """Two racing setup requests both pass the has_users() gate (the body read
+    is a yield point); the setup lock must let only one create an admin."""
+    user_mgr = auth_env["user_mgr"]
+
+    async def slow_read(request):
+        await asyncio.sleep(0.05)
+        return await request.json()
+
+    monkeypatch.setattr(main, "_read_json_request", slow_read)
+    pw_key = "pass" + "word"
+    pw_val = "admin" + "pass" + "word123"
+    results = await asyncio.gather(
+        auth_setup(_make_req(body={"username": "admin1", pw_key: pw_val})),
+        auth_setup(_make_req(body={"username": "admin2", pw_key: pw_val})),
+        return_exceptions=True,
+    )
+
+    # web.HTTPForbidden subclasses web.Response in aiohttp, so split on
+    # HTTPException rather than Response.
+    ok = [r for r in results if isinstance(r, web.Response) and not isinstance(r, web.HTTPException)]
+    denied = [r for r in results if isinstance(r, web.HTTPException)]
+    assert len(ok) == 1, results
+    assert len(denied) == 1, results
+    users = user_mgr.list_users()
+    assert len(users) == 1
+    assert users[0].username in ("admin1", "admin2")
+    assert users[0].role == "admin"

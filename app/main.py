@@ -413,6 +413,10 @@ serializer = ObjectSerializer()
 
 user_mgr = UserManager(config.STATE_DIR)
 session_mgr = SessionManager(config.STATE_DIR)
+# Serializes the first-run setup's check-and-create: two concurrent requests
+# both pass the has_users() gate (the body read is a yield point), and the
+# loser must not get a second admin account.
+_setup_lock = asyncio.Lock()
 
 if config.AUTH_ENABLED and config.ADMIN_USER and config.ADMIN_PASSWORD:
     user_mgr.bootstrap_admin(config.ADMIN_USER, config.ADMIN_PASSWORD)
@@ -1229,10 +1233,15 @@ async def add(request):
     if config.AUTH_ENABLED and user:
         options = options.replace(user=user.username)
         user_cookie = get_user_cookies_path(user)
-        if os.path.exists(user_cookie) and 'cookiefile' not in options.ytdl_options_overrides:
-            options = options.replace(
-                ytdl_options_overrides={**options.ytdl_options_overrides, 'cookiefile': user_cookie}
-            )
+        if os.path.exists(user_cookie):
+            # The uploaded per-user cookie jar always wins over presets and any
+            # operator-configured cookiefile, and it rides a dedicated field
+            # that client overrides cannot touch (the merge layer strips
+            # 'cookiefile' from them), so a request can never point a download
+            # at another user's jar. Applied on every add regardless of
+            # ALLOW_YTDL_OPTIONS_OVERRIDES -- that gate governs client
+            # overrides, not the server-computed per-user file.
+            options = options.replace(cookiefile=user_cookie)
     log.info(
         "Add download request: type=%s quality=%s format=%s has_folder=%s auto_start=%s user=%s",
         options.download_type,
@@ -1780,7 +1789,13 @@ async def auth_setup(request):
     if len(password) < 6:
         raise web.HTTPBadRequest(reason='Password must be at least 6 characters long')
 
-    user = user_mgr.create_user(username, password, role='admin')
+    async with _setup_lock:
+        # Re-checked under the lock: two concurrent setup requests both pass
+        # the has_users() gate at the top of this handler (the body read above
+        # is a yield point), and the loser must not get a second admin.
+        if user_mgr.has_users():
+            raise web.HTTPForbidden(reason='Setup is already completed')
+        user = user_mgr.create_user(username, password, role='admin')
     token = session_mgr.create_session(user.id)
     response = web.json_response({
         'status': 'ok',

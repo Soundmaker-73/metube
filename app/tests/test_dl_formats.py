@@ -290,3 +290,25 @@ class AutoAudioMappingTests(unittest.TestCase):
         self.assertEqual(self._target("with_cover", "wav"), "flac")
         self.assertEqual(self._target("with_cover", "aiff"), "flac")
         self.assertEqual(self._target("with_cover", "wma"), "mp3")
+
+
+class MergeOptionLayersSecurityTests(unittest.TestCase):
+    """Client overrides must never carry credential-file keys."""
+
+    def test_strips_cookiefile_and_cookiesfrombrowser_from_overrides(self):
+        merged = merge_ytdl_option_layers(
+            [], {"cookiefile": "/other/jar.txt", "cookiesfrombrowser": ("chrome",), "proxy": "http://p:1"},
+            {}, allow_overrides=True)
+        self.assertNotIn("cookiefile", merged)
+        self.assertNotIn("cookiesfrombrowser", merged)
+        self.assertEqual(merged["proxy"], "http://p:1")
+
+    def test_keeps_cookiefile_from_operator_configured_presets(self):
+        merged = merge_ytdl_option_layers(
+            ["p"], {"cookiefile": "/evil.txt"}, {"p": {"cookiefile": "/preset.txt"}},
+            allow_overrides=True)
+        self.assertEqual(merged["cookiefile"], "/preset.txt")
+
+    def test_harmless_override_keys_still_apply(self):
+        merged = merge_ytdl_option_layers([], {"writesubtitles": True}, {}, allow_overrides=True)
+        self.assertTrue(merged["writesubtitles"])

@@ -40,6 +40,12 @@ class DownloadOptions:
     sponsorblock: bool = False
     audio_tags: str = 'with_cover'
     video_password: Optional[str] = field(default=None, repr=False)
+    # The per-user uploaded cookie jar, as a server-computed path. A dedicated
+    # field rather than a ytdl_options_overrides entry: the merge layer strips
+    # 'cookiefile' from client overrides (any authenticated user could point it
+    # at another user's jar), so the per-user file needs a channel of its own
+    # that survives both the overrides gate and client tampering.
+    cookiefile: Optional[str] = field(default=None, repr=False)
     user: str = ''
 
     def __post_init__(self):

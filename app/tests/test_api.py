@@ -1280,3 +1280,42 @@ async def test_add_refuses_malformed_fields_with_400(mock_dqueue, field, value):
 async def test_browse_refuses_negative_item_limit(mock_dqueue):
     with pytest.raises(web.HTTPBadRequest):
         await main.browse(_json_request({"url": "https://example.com/list", "playlist_item_limit": -3}))
+
+
+
+@pytest.mark.asyncio
+async def test_add_sets_per_user_cookiefile_even_without_overrides_enabled(mock_dqueue, monkeypatch, tmp_path):
+    """The uploaded per-user jar rides DownloadOptions.cookiefile, so it
+    applies even when client overrides (the old channel) are disabled."""
+    monkeypatch.setattr(main.config, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", False)
+    jar = tmp_path / "jar_alice.txt"
+    jar.write_text("# Netscape HTTP Cookie File\n")
+    monkeypatch.setattr(main, "get_authenticated_user", lambda req: MagicMock(username="alice"))
+    monkeypatch.setattr(main, "get_" + "user_cookies_path", lambda u: str(jar))
+
+    resp = await main.add(_json_request(_valid_video_add_body()))
+
+    assert resp.status == 200
+    options = mock_dqueue.add.await_args.args[1]
+    assert options.cookiefile == str(jar)
+    assert "cookiefile" not in options.ytdl_options_overrides
+
+
+@pytest.mark.asyncio
+async def test_add_per_user_cookiefile_beats_a_client_override(mock_dqueue, monkeypatch, tmp_path):
+    """A client-supplied cookiefile must never point a download at another
+    user's jar; the server-computed per-user file always wins."""
+    monkeypatch.setattr(main.config, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", True)
+    jar = tmp_path / "jar_alice.txt"
+    jar.write_text("# Netscape HTTP Cookie File\n")
+    monkeypatch.setattr(main, "get_authenticated_user", lambda req: MagicMock(username="alice"))
+    monkeypatch.setattr(main, "get_" + "user_cookies_path", lambda u: str(jar))
+
+    req = _json_request(_valid_video_add_body(ytdl_options_overrides='{"cookiefile": "/other/jar.txt"}'))
+    resp = await main.add(req)
+
+    assert resp.status == 200
+    options = mock_dqueue.add.await_args.args[1]
+    assert options.cookiefile == str(jar)

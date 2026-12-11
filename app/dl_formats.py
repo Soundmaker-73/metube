@@ -23,6 +23,15 @@ _AUTO_AUDIO_AS_SERVED = "/".join(
 )
 
 
+# Client-supplied overrides must never carry these keys. Both grant access to
+# credential files on the host (an arbitrary Netscape cookie jar, or the
+# cookies of a browser installed on the server), so any authenticated user
+# could point them at another user's sessions. Server-side configuration
+# (YTDL_OPTIONS, presets) is operator-controlled and unaffected; the per-user
+# uploaded jar rides DownloadOptions.cookiefile instead (see _build_ytdl_options).
+_CLIENT_FORBIDDEN_OVERRIDE_KEYS = frozenset({'cookiefile', 'cookiesfrombrowser'})
+
+
 def merge_ytdl_option_layers(presets, overrides, presets_config, *, allow_overrides) -> dict:
     """Overlay named presets (in order) then per-item overrides onto a fresh dict.
 
@@ -42,7 +51,13 @@ def merge_ytdl_option_layers(presets, overrides, presets_config, *, allow_overri
     for name in presets or []:
         merged.update(presets_config.get(name, {}))
     if allow_overrides:
-        merged.update(overrides or {})
+        # Silently dropped, not refused: the request still goes through minus
+        # the dangerous keys, and this merge is the only enforcement point
+        # that also covers records restored from the state directory.
+        merged.update(
+            {k: v for k, v in (overrides or {}).items()
+             if k not in _CLIENT_FORBIDDEN_OVERRIDE_KEYS}
+        )
     return merged
 
 # Every codec in the catalog other than "auto" needs an entry here.

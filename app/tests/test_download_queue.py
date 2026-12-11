@@ -220,7 +220,7 @@ async def test_add_reports_an_error_swallowed_by_ignoreerrors(dq_env):
     returns None instead of raising; the add should report that error."""
     dq = DownloadQueue(dq_env, AsyncMock())
 
-    def fake_extract(self, url, presets=None, overrides=None, logger=None, video_password=None):
+    def fake_extract(self, url, presets=None, overrides=None, logger=None, video_password=None, cookiefile=None):
         logger.error("ERROR: [youtube] abc: Private video")
         return None
 
@@ -1718,7 +1718,7 @@ async def test_probe_scheduled_starts_when_live(dq_env):
 
     download = dq.queue.get(url)
 
-    def fake_probe_extract(self, probe_url, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None):
+    def fake_probe_extract(self, probe_url, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None, cookiefile=None):
         assert probe_url == url
         return {
             "_type": "video",
@@ -1773,7 +1773,7 @@ async def test_probe_scheduled_download_passes_video_password(dq_env):
 
     captured = {}
 
-    def fake_probe_extract(self, probe_url, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None):
+    def fake_probe_extract(self, probe_url, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None, cookiefile=None):
         captured["video_password"] = video_password
         return {
             "_type": "video",
@@ -2403,3 +2403,133 @@ def test_record_from_an_old_version_gets_every_default():
         assert getattr(info, name) == default, name
     info.subtitle_files.append("x")
     assert _DOWNLOAD_INFO_DEFAULTS["subtitle_files"] == []
+
+
+def test_build_ytdl_options_applies_cookiefile_without_overrides_enabled(dq_env):
+    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = False
+    dq = DownloadQueue(dq_env, MagicMock())
+    jar = os.path.join(dq_env.STATE_DIR, "jar_alice.txt")
+    open(jar, "w").close()
+    opts = dq._build_ytdl_options((), {}, None, cookiefile=jar)
+    assert opts["cookiefile"] == jar
+
+
+def test_build_ytdl_options_cookiefile_field_wins_over_presets_and_overrides(dq_env):
+    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = True
+    dq_env.YTDL_OPTIONS = {"cookiefile": "/global.txt"}
+    dq_env.YTDL_OPTIONS_PRESETS = {"P": {"cookiefile": "/preset.txt"}}
+    dq = DownloadQueue(dq_env, MagicMock())
+    jar = os.path.join(dq_env.STATE_DIR, "jar_alice.txt")
+    open(jar, "w").close()
+    opts = dq._build_ytdl_options(("P",), {"cookiefile": "/evil.txt"}, None, cookiefile=jar)
+    assert opts["cookiefile"] == jar
+
+
+def test_build_ytdl_options_never_takes_cookiefile_from_client_overrides(dq_env):
+    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = True
+    dq_env.YTDL_OPTIONS = {}
+    dq = DownloadQueue(dq_env, MagicMock())
+    opts = dq._build_ytdl_options(
+        (), {"cookiefile": "/evil.txt", "cookiesfrombrowser": ("chrome",)}, None)
+    assert "cookiefile" not in opts
+    assert "cookiesfrombrowser" not in opts
+
+
+def _start_fakes():
+    """A status queue backed by a real thread-safe queue and a child-process
+    double whose join() fails like a torn-down executor would."""
+    import queue as stdlib_queue
+    fake_queue = stdlib_queue.Queue()
+    fake_proc = MagicMock()
+    fake_proc.pid = 999999  # no such process: _signal_group falls through safely
+    fake_proc.is_alive = MagicMock(return_value=True)
+    fake_proc.join = MagicMock(side_effect=RuntimeError("join failed"))
+    fake_mgr = MagicMock()
+    fake_mgr.Queue = MagicMock(return_value=fake_queue)
+    fake_ctx = MagicMock()
+    fake_ctx.Manager = MagicMock(return_value=fake_mgr)
+    fake_ctx.Process = MagicMock(return_value=fake_proc)
+    return fake_ctx, fake_proc, fake_queue
+
+
+@pytest.mark.asyncio
+async def test_start_failure_delivers_status_sentinel(dq_env):
+    """The status consumer must never stay parked after start() fails: a
+    parked consumer holds one of the download executor's bounded threads
+    forever, and enough failures deadlock every later download."""
+    download = _make_download(dq_env)
+    fake_ctx, fake_proc, _fake_queue = _start_fakes()
+    notifier = MagicMock()
+    notifier.updated = AsyncMock(return_value=None)
+
+    with patch("ytdl._MP_CTX", fake_ctx), patch.object(Download, "manager", None):
+        with pytest.raises(RuntimeError, match="join failed"):
+            await download.start(notifier)
+
+    # The consumer received its sentinel and terminated instead of leaking a
+    # thread; the half-started child was reaped.
+    await asyncio.wait_for(download.status_task, timeout=5)
+    fake_proc.kill.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_start_notifier_failure_still_reaps_child(dq_env):
+    download = _make_download(dq_env)
+    fake_ctx, fake_proc, fake_queue = _start_fakes()
+    notifier = MagicMock()
+    notifier.updated = AsyncMock(side_effect=RuntimeError("socket down"))
+
+    with patch("ytdl._MP_CTX", fake_ctx), patch.object(Download, "manager", None):
+        with pytest.raises(RuntimeError, match="socket down"):
+            await download.start(notifier)
+
+    fake_proc.kill.assert_called()
+    assert download.status_task is None
+    # No consumer ever started, but the sentinel is still delivered so a late
+    # consumer could never block on a queue that will never see one.
+    assert fake_queue.get_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_update_status_survives_a_failing_message(dq_env):
+    """A malformed or racing status message must not take the status loop
+    down: its death turns a download yt-dlp already finished into a failed
+    one. Warn and continue, per AGENTS.md."""
+    import queue as stdlib_queue
+    download = _make_download(dq_env)
+    download.status_queue = stdlib_queue.Queue()
+    download.loop = asyncio.get_running_loop()
+    seen = []
+
+    async def flaky_updated(info):
+        seen.append(info.status)
+        if info.status == "downloading":
+            raise RuntimeError("notifier down")
+
+    download.notifier = MagicMock()
+    download.notifier.updated = flaky_updated
+    download.status_queue.put({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
+    download.status_queue.put({"status": "finished"})
+    download.status_queue.put(None)
+
+    await asyncio.wait_for(download.update_status(), timeout=5)
+
+    assert download.info.status == "finished"
+    assert seen == ["downloading", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_apply_status_keeps_tmpfilename_when_key_absent(dq_env):
+    """MeTube's own synthesized status dicts lack 'tmpfilename'; a blind
+    assignment would clobber the tracked partial path and defeat the
+    temp-file cleanup after a failed run."""
+    download = _make_download(dq_env)
+    download.notifier = MagicMock()
+    download.notifier.updated = AsyncMock(return_value=None)
+    download.tmpfilename = "/tmp/part.file"
+
+    await download._apply_status({"status": "error", "msg": "boom"})
+    assert download.tmpfilename == "/tmp/part.file"
+
+    await download._apply_status({"status": "downloading", "tmpfilename": "/tmp/new.part"})
+    assert download.tmpfilename == "/tmp/new.part"

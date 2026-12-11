@@ -48,3 +48,10 @@ def test_round_trips_through_a_stored_download():
     info = DownloadInfo(id="i", title="t", url="u", error=None, entry=None, **options.download_info_fields())
     assert DownloadOptions.from_info(info) == options
     assert DownloadOptions.from_info(info, auto_start=False).auto_start is False
+
+
+def test_cookiefile_survives_the_download_info_round_trip():
+    options = DownloadOptions(cookiefile="/state/jar_alice.txt")
+    info = DownloadInfo(id="i", title="t", url="u", error=None, entry=None, **options.download_info_fields())
+    assert info.cookiefile == "/state/jar_alice.txt"
+    assert DownloadOptions.from_info(info) == options

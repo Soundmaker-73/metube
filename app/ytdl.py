@@ -573,6 +573,7 @@ _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
     "sponsorblock": False,
     "audio_tags": "with_cover",
     "video_password": None,
+    "cookiefile": None,
     "user": "",
     "chapter_template": "",
     "subtitle_language": "en",
@@ -623,6 +624,7 @@ class DownloadInfo:
         sponsorblock=False,
         audio_tags='with_cover',
         video_password=None,
+        cookiefile=None,
         user="",
     ):
         self.id = id if len(custom_name_prefix) == 0 else f'{custom_name_prefix}.{id}'
@@ -652,6 +654,7 @@ class DownloadInfo:
         self.sponsorblock = sponsorblock
         self.audio_tags = audio_tags
         self.video_password = video_password
+        self.cookiefile = cookiefile
         self.user = user
         self.chapter_template = chapter_template
         self.subtitle_language = subtitle_language
@@ -765,6 +768,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "size",
     "chapter_files",
     "user",
+    "cookiefile",
 )
 
 
@@ -862,6 +866,7 @@ class Download:
         self.canceled = False
         self.tmpfilename = None
         self.status_queue = None
+        self.status_task = None
         self.proc = None
         self.loop = None
         self.notifier = None
@@ -1124,16 +1129,31 @@ class Download:
         self.loop = asyncio.get_running_loop()
         self.notifier = notifier
         self._executor = executor
-        self.info.status = 'preparing'
-        await self.notifier.updated(self.info)
-        self.status_task = asyncio.create_task(self.update_status())
-        await self.loop.run_in_executor(self._executor, self.proc.join)
-        # Signal update_status to stop and wait for it to finish
-        # so that all status updates (including MoveFiles with correct
-        # file size) are processed before _post_download_cleanup runs.
-        if self.status_queue is not None:
-            self.status_queue.put(None)
-        await self.status_task
+        try:
+            self.info.status = 'preparing'
+            await self.notifier.updated(self.info)
+            self.status_task = asyncio.create_task(self.update_status())
+            await self.loop.run_in_executor(self._executor, self.proc.join)
+        finally:
+            # Unconditional: signal update_status to stop and wait for it to
+            # finish so that all status updates (including MoveFiles with
+            # correct file size) are processed before _post_download_cleanup
+            # runs. A consumer left parked in status_queue.get() after a
+            # failure would hold one of the download executor's bounded
+            # threads forever, and enough such failures deadlock every later
+            # download in proc.join() with no thread left to run them.
+            if self.status_queue is not None:
+                self.status_queue.put(None)
+            try:
+                if self.status_task is not None:
+                    await asyncio.shield(self.status_task)
+            except Exception:
+                log.exception(f"Status updates failed for: {self.info.title}")
+            finally:
+                # On the failure paths proc.join() never completed: reap the
+                # child so a half-started yt-dlp cannot outlive its record.
+                if self.running():
+                    self._kill_if_alive()
 
     def _signal_group(self, sig):
         """Send *sig* to the download's process group, falling back to the
@@ -1220,104 +1240,123 @@ class Download:
             if self.canceled:
                 log.info(f"Download {self.info.title} is canceled; stopping status updates.")
                 return
-            self.tmpfilename = status.get('tmpfilename')
-            if 'filename' in status:
-                fileName = status.get('filename')
-                rel_name = os.path.relpath(fileName, self.download_dir)
-                # For captions mode, ignore media-like placeholders and let subtitle_file
-                # statuses define the final file shown in the UI.
-                if getattr(self.info, 'download_type', '') == 'captions':
-                    requested_subtitle_format = str(getattr(self.info, 'format', '')).lower()
-                    allowed_caption_exts = ('.txt',) if requested_subtitle_format == 'txt' else ('.vtt', '.srt', '.sbv', '.scc', '.ttml', '.dfxp')
-                    if not rel_name.lower().endswith(allowed_caption_exts):
-                        continue
-                self.info.filename = rel_name
-                # Stat only on a terminal status. yt-dlp documents 'filename' as
-                # always present in a progress hook, but until the download
-                # finishes the bytes are in tmpfilename and 'filename' is a
-                # destination that does not exist yet -- so this was two
-                # blocking syscalls on the event loop, twice a second per
-                # active download, to arrive at None. A stat that takes seconds
-                # on a contended filesystem stalls every other request the
-                # server is serving. Nothing displays the size before
-                # completion: the Downloading table has no size column.
-                if status.get('status') == 'finished':
-                    self.info.size = os.path.getsize(fileName) if os.path.exists(fileName) else None
-                if getattr(self.info, 'download_type', '') == 'thumbnail':
-                    # The thumbnail convertor always emits a .jpg, but yt-dlp may
-                    # report the pre-conversion media/thumbnail extension
-                    # (.webm/.mp4/.png/.webp/...). Normalise to .jpg regardless.
-                    self.info.filename = os.path.splitext(self.info.filename)[0] + '.jpg'
+            # One malformed or racing status message must not take the
+            # whole loop down: update_status is the only consumer of the
+            # queue, and its death turns a download yt-dlp already finished
+            # into a failed one (a stat race on a deleted file, a contended
+            # filesystem). Warn and continue, per AGENTS.md.
+            try:
+                await self._apply_status(status)
+            except Exception:
+                log.exception(
+                    f"Error applying status update for {self.info.title}; skipping: {status}")
 
-            # Handle chapter files
-            log.debug(f"Update status for {self.info.title}: {status}")
-            if 'chapter_file' in status:
-                chapter_file = status.get('chapter_file')
-                if not hasattr(self.info, 'chapter_files'):
-                    self.info.chapter_files = []
-                rel_path = os.path.relpath(chapter_file, self.download_dir)
-                file_size = os.path.getsize(chapter_file) if os.path.exists(chapter_file) else None
-                #Postprocessor hook called multiple times with chapters. Only insert if not already present.
-                existing = next((cf for cf in self.info.chapter_files if cf['filename'] == rel_path), None)
-                if not existing:
-                    self.info.chapter_files.append({'filename': rel_path, 'size': file_size})
-                # Skip the rest of status processing for chapter files
-                continue
+    async def _apply_status(self, status):
+        """Apply one status message from the download process.
 
-            if 'subtitle_file' in status:
-                subtitle_file = status.get('subtitle_file')
-                if not subtitle_file:
-                    continue
-                subtitle_output_file = subtitle_file
+        Called under the update_status error guard; a `return` skips the
+        rest of this message and waits for the next one.
+        """
+        # Only overwrite with a real value: MeTube's own synthesized status
+        # dicts (errors, bare 'finished', postprocessing) lack the key and
+        # would clobber the tracked partial-file path with None, defeating
+        # the temp-file cleanup after a failed run.
+        if status.get('tmpfilename'):
+            self.tmpfilename = status['tmpfilename']
+        if 'filename' in status:
+            fileName = status.get('filename')
+            rel_name = os.path.relpath(fileName, self.download_dir)
+            # For captions mode, ignore media-like placeholders and let subtitle_file
+            # statuses define the final file shown in the UI.
+            if getattr(self.info, 'download_type', '') == 'captions':
+                requested_subtitle_format = str(getattr(self.info, 'format', '')).lower()
+                allowed_caption_exts = ('.txt',) if requested_subtitle_format == 'txt' else ('.vtt', '.srt', '.sbv', '.scc', '.ttml', '.dfxp')
+                if not rel_name.lower().endswith(allowed_caption_exts):
+                    return
+            self.info.filename = rel_name
+            # Stat only on a terminal status. yt-dlp documents 'filename' as
+            # always present in a progress hook, but until the download
+            # finishes the bytes are in tmpfilename and 'filename' is a
+            # destination that does not exist yet -- so this was two
+            # blocking syscalls on the event loop, twice a second per
+            # active download, to arrive at None. A stat that takes seconds
+            # on a contended filesystem stalls every other request the
+            # server is serving. Nothing displays the size before
+            # completion: the Downloading table has no size column.
+            if status.get('status') == 'finished':
+                self.info.size = os.path.getsize(fileName) if os.path.exists(fileName) else None
+            if getattr(self.info, 'download_type', '') == 'thumbnail':
+                # The thumbnail convertor always emits a .jpg, but yt-dlp may
+                # report the pre-conversion media/thumbnail extension
+                # (.webm/.mp4/.png/.webp/...). Normalise to .jpg regardless.
+                self.info.filename = os.path.splitext(self.info.filename)[0] + '.jpg'
 
-                # txt mode is derived from SRT by stripping cue metadata.
-                if getattr(self.info, 'download_type', '') == 'captions' and str(getattr(self.info, 'format', '')).lower() == 'txt':
-                    converted_txt = _convert_srt_to_txt_file(subtitle_file)
-                    if converted_txt:
-                        subtitle_output_file = converted_txt
-                        if converted_txt != subtitle_file:
-                            try:
-                                os.remove(subtitle_file)
-                            except OSError as exc:
-                                log.debug(f"Could not remove temporary SRT file {subtitle_file}: {exc}")
+        # Handle chapter files
+        log.debug(f"Update status for {self.info.title}: {status}")
+        if 'chapter_file' in status:
+            chapter_file = status.get('chapter_file')
+            if not hasattr(self.info, 'chapter_files'):
+                self.info.chapter_files = []
+            rel_path = os.path.relpath(chapter_file, self.download_dir)
+            file_size = os.path.getsize(chapter_file) if os.path.exists(chapter_file) else None
+            #Postprocessor hook called multiple times with chapters. Only insert if not already present.
+            existing = next((cf for cf in self.info.chapter_files if cf['filename'] == rel_path), None)
+            if not existing:
+                self.info.chapter_files.append({'filename': rel_path, 'size': file_size})
+            # Skip the rest of status processing for chapter files
+            return
+        if 'subtitle_file' in status:
+            subtitle_file = status.get('subtitle_file')
+            if not subtitle_file:
+                return
+            subtitle_output_file = subtitle_file
 
-                rel_path = os.path.relpath(subtitle_output_file, self.download_dir)
-                file_size = os.path.getsize(subtitle_output_file) if os.path.exists(subtitle_output_file) else None
-                existing = next((sf for sf in self.info.subtitle_files if sf['filename'] == rel_path), None)
-                if not existing:
-                    self.info.subtitle_files.append({'filename': rel_path, 'size': file_size})
-                # Prefer first subtitle file as the primary result link in captions mode.
-                # It replaces any filename the progress hook set: that one is the
-                # path before MoveFiles, in the temp location when that differs.
-                if getattr(self.info, 'download_type', '') == 'captions' and (
-                    self.info.subtitle_files[0]['filename'] == rel_path or
-                    str(getattr(self.info, 'format', '')).lower() == 'txt'
-                ):
-                    self.info.filename = rel_path
-                    self.info.size = file_size
-                continue
+            # txt mode is derived from SRT by stripping cue metadata.
+            if getattr(self.info, 'download_type', '') == 'captions' and str(getattr(self.info, 'format', '')).lower() == 'txt':
+                converted_txt = _convert_srt_to_txt_file(subtitle_file)
+                if converted_txt:
+                    subtitle_output_file = converted_txt
+                    if converted_txt != subtitle_file:
+                        try:
+                            os.remove(subtitle_file)
+                        except OSError as exc:
+                            log.debug(f"Could not remove temporary SRT file {subtitle_file}: {exc}")
 
-            # yt-dlp's postprocessor metaclass wraps run() once per class in the
-            # MRO, so a postprocessor whose subclass overrides run reports
-            # started twice (FFmpegCopyStream, among others). Nothing has changed
-            # between the two, so drop the repeat rather than re-encode and
-            # rebroadcast the same state to every connected client. Compared
-            # against the live status, not a flag in the hook, so the phase is
-            # still announced when a pre_process postprocessor ran before the
-            # download and 'downloading' came in between.
-            if status['status'] == 'postprocessing' and self.info.status == 'postprocessing':
-                continue
-
-            self.info.status = status['status']
-            self.info.msg = status.get('msg')
-            if 'downloaded_bytes' in status:
-                total = status.get('total_bytes') or status.get('total_bytes_estimate')
-                if total:
-                    self.info.percent = status['downloaded_bytes'] / total * 100
-            self.info.speed = status.get('speed')
-            self.info.eta = status.get('eta')
-            log.debug(f"Updating status for {self.info.title}: {status}")
-            await self.notifier.updated(self.info)
+            rel_path = os.path.relpath(subtitle_output_file, self.download_dir)
+            file_size = os.path.getsize(subtitle_output_file) if os.path.exists(subtitle_output_file) else None
+            existing = next((sf for sf in self.info.subtitle_files if sf['filename'] == rel_path), None)
+            if not existing:
+                self.info.subtitle_files.append({'filename': rel_path, 'size': file_size})
+            # Prefer first subtitle file as the primary result link in captions mode.
+            # It replaces any filename the progress hook set: that one is the
+            # path before MoveFiles, in the temp location when that differs.
+            if getattr(self.info, 'download_type', '') == 'captions' and (
+                self.info.subtitle_files[0]['filename'] == rel_path or
+                str(getattr(self.info, 'format', '')).lower() == 'txt'
+            ):
+                self.info.filename = rel_path
+                self.info.size = file_size
+            return
+        # yt-dlp's postprocessor metaclass wraps run() once per class in the
+        # MRO, so a postprocessor whose subclass overrides run reports
+        # started twice (FFmpegCopyStream, among others). Nothing has changed
+        # between the two, so drop the repeat rather than re-encode and
+        # rebroadcast the same state to every connected client. Compared
+        # against the live status, not a flag in the hook, so the phase is
+        # still announced when a pre_process postprocessor ran before the
+        # download and 'downloading' came in between.
+        if status['status'] == 'postprocessing' and self.info.status == 'postprocessing':
+            return
+        self.info.status = status['status']
+        self.info.msg = status.get('msg')
+        if 'downloaded_bytes' in status:
+            total = status.get('total_bytes') or status.get('total_bytes_estimate')
+            if total:
+                self.info.percent = status['downloaded_bytes'] / total * 100
+        self.info.speed = status.get('speed')
+        self.info.eta = status.get('eta')
+        log.debug(f"Updating status for {self.info.title}: {status}")
+        await self.notifier.updated(self.info)
 
 class PersistentQueue:
     def __init__(self, name, path):
@@ -1609,6 +1648,7 @@ class DownloadQueue:
                     url,
                     getattr(info, 'ytdl_options_presets', None),
                     getattr(info, 'ytdl_options_overrides', {}) or {},
+                    cookiefile=getattr(info, 'cookiefile', None),
                     video_password=getattr(info, 'video_password', None),
                 ),
             )
@@ -1742,7 +1782,7 @@ class DownloadQueue:
             log.debug(f'Auto-clearing completed download: {url}')
             await self.clear([url])
 
-    def _build_ytdl_options(self, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None):
+    def _build_ytdl_options(self, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None, cookiefile=None):
         """Merge global options, presets (in order), and per-download overrides."""
         opts = dict(self.config.YTDL_OPTIONS)
         opts.update(merge_ytdl_option_layers(
@@ -1760,16 +1800,23 @@ class DownloadQueue:
             # preset or override might also set — it's the only place this key
             # gets injected, so this is the sole point of precedence.
             opts['videopassword'] = video_password
+        if cookiefile and os.path.exists(cookiefile):
+            # Same precedence rule as videopassword: the dedicated field is
+            # the sole point this key gets injected, so it always wins over
+            # anything a preset might set (client overrides cannot carry
+            # 'cookiefile' at all -- the merge layer strips it). Existence-
+            # checked because a restored record can outlive the uploaded jar.
+            opts['cookiefile'] = cookiefile
         return opts
 
-    def __extract_info(self, url, ytdl_options_presets=None, ytdl_options_overrides=None, logger=None, video_password=None):
+    def __extract_info(self, url, ytdl_options_presets=None, ytdl_options_overrides=None, logger=None, video_password=None, cookiefile=None):
         # NOTE: extraction runs in the main process, so the connect-time socket
         # guard (installed only in the download subprocess) does not apply here.
         # The ingress validate_url check guards the submitted URL, but redirects
         # followed during extraction are not re-validated. See url_guard's module
         # docstring for why the guard can't be installed process-wide.
         debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
-        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
+        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password, cookiefile=cookiefile)
         params = {
             **user_opts,
             'quiet': not debug_logging,
@@ -1846,6 +1893,7 @@ class DownloadQueue:
             getattr(dl, 'ytdl_options_presets', None),
             getattr(dl, 'ytdl_options_overrides', {}) or {},
             getattr(dl, 'video_password', None),
+            cookiefile=getattr(dl, 'cookiefile', None),
         )
         playlist_item_limit = getattr(dl, 'playlist_item_limit', 0)
         if playlist_item_limit > 0:
@@ -1868,7 +1916,7 @@ class DownloadQueue:
         await self.notifier.added(dl)
 
     def __write_feed_metadata_sync(self, entry, etype, download_type, folder,
-                                   ytdl_options_presets, ytdl_options_overrides, video_password=None, user=None):
+                                   ytdl_options_presets, ytdl_options_overrides, video_password=None, user=None, cookiefile=None):
         """Write the feed-level .info.json/description/thumbnail for a playlist
         or channel add, using the same output template its items will use.
 
@@ -1883,7 +1931,7 @@ class DownloadQueue:
         playlist-file writing without re-extracting anything or touching
         yt-dlp's private write helpers.
         """
-        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
+        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password, cookiefile=cookiefile)
         wants = ('writeinfojson', 'writedescription', 'writethumbnail', 'write_all_thumbnails')
         if not any(user_opts.get(key) for key in wants):
             return
@@ -1949,6 +1997,7 @@ class DownloadQueue:
                     self.__write_feed_metadata_sync, entry, etype, options.download_type, options.folder,
                     options.ytdl_options_presets, options.ytdl_options_overrides, options.video_password,
                     getattr(options, 'user', None),
+                    cookiefile=getattr(options, 'cookiefile', None),
                 ),
             )
         except Exception as exc:
@@ -2095,7 +2144,8 @@ class DownloadQueue:
         # reads `proxy` from them — a proxied fetch resolves at the proxy, so
         # the address check is skipped rather than leaking the hostname here.
         proxies = download_proxies(self._build_ytdl_options(
-            options.ytdl_options_presets, options.ytdl_options_overrides, options.video_password))
+            options.ytdl_options_presets, options.ytdl_options_overrides, options.video_password,
+            cookiefile=options.cookiefile))
         url_error = await asyncio.get_running_loop().run_in_executor(
             None, partial(validate_url, url,
                           allow_private=self.config.ALLOW_PRIVATE_ADDRESSES,
@@ -2110,7 +2160,7 @@ class DownloadQueue:
                 None,
                 partial(self.__extract_info, url, options.ytdl_options_presets,
                         options.ytdl_options_overrides, extract_logger,
-                        video_password=options.video_password),
+                        video_password=options.video_password, cookiefile=options.cookiefile),
             )
         except yt_dlp.utils.YoutubeDLError as exc:
             msg = str(exc)
