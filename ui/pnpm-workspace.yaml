@@ -4,3 +4,8 @@ allowBuilds:
   esbuild: true
   lmdb: true
   msgpackr-extract: true
+overrides:
+  # ws <= 8.21.x is held by engine.io-client (~8.21.0) with no upstream
+  # release allowing 8.23; force the CVE-fixed line (semver-minor in 8.x).
+  # socket.io-adapter@2.5.9 already declares ^8.23.0 itself.
+  ws: ^8.23.2

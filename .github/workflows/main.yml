@@ -6,6 +6,13 @@ on:
       - 'master'
     paths-ignore:
       - '**.md'
+  # Quality gates must run before code lands, not after: without this
+  # trigger PRs (including Dependabot) merge with zero checks.
+  pull_request:
+    branches:
+      - 'master'
+    paths-ignore:
+      - '**.md'
 
 jobs:
   quality-checks:
@@ -46,13 +53,57 @@ jobs:
       - name: Run Trivy filesystem scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          # pnpm 12 writes a two-document lockfile that trivy <= 0.71
+          # silently skips (aquasecurity/trivy#10858), leaving frontend
+          # dependencies unscanned.
+          trivy-version: v0.77.0
           scan-type: fs
           scan-ref: .
           format: table
           severity: CRITICAL,HIGH
+          # Gate the build: report-only scanning let CRITICAL/HIGH findings
+          # merge silently. ignore-unfixed keeps the gate on actionable CVEs.
+          exit-code: '1'
+          ignore-unfixed: true
+
+  # Scans the image users actually run (OS packages, the pinned ffmpeg and
+  # bgutil binaries) -- the fs scan above cannot see any of that. Runs only
+  # on push: PRs stay fast with lint/tests/fs-scan, and a scan failure here
+  # blocks the publish below.
+  image-scan:
+    needs: quality-checks
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build image for scanning
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: metube:ci
+          build-args: |
+            VERSION=ci
+      - name: Run Trivy image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          # pnpm 12 writes a two-document lockfile that trivy <= 0.71
+          # silently skips (aquasecurity/trivy#10858), leaving frontend
+          # dependencies unscanned.
+          trivy-version: v0.77.0
+          scan-type: image
+          image-ref: metube:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
 
   dockerhub-build-push:
-    needs: quality-checks
+    needs: [quality-checks, image-scan]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       -
